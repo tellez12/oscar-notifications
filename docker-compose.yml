@@ -1,0 +1,88 @@
+version: "3.9"
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: oscar
+      POSTGRES_PASSWORD: oscar_secret
+      POSTGRES_DB: oscar_notifications
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oscar -d oscar_notifications"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  localstack:
+    build: ./localstack
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: sns,sqs
+      DEFAULT_REGION: us-east-1
+      LOCALSTACK_HOST: localstack
+    volumes:
+      - localstack_data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"running\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    networks:
+      - internal
+
+  app:
+    build: .
+    ports:
+      - "8001:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://oscar:oscar_secret@db:5432/oscar_notifications
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_TOPIC_ARN: arn:aws:sns:us-east-1:000000000000:booking-events
+      SQS_CUSTOMER_URL: http://localstack:4566/000000000000/customer-notifications
+      SQS_DEALER_URL: http://localstack:4566/000000000000/dealer-alerts
+      SQS_METRICS_URL: http://localstack:4566/000000000000/metrics
+      SQS_CUSTOMER_DLQ_URL: http://localstack:4566/000000000000/customer-notifications-dlq
+      SQS_DEALER_DLQ_URL: http://localstack:4566/000000000000/dealer-alerts-dlq
+      SQS_METRICS_DLQ_URL: http://localstack:4566/000000000000/metrics-dlq
+      SEED_ON_STARTUP: "true"
+      LOG_LEVEL: INFO
+    depends_on:
+      db:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    command: >
+      sh -c "
+        alembic upgrade head &&
+        python -m app.seed &&
+        uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      "
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=web"
+      - "traefik.http.routers.oscar-notifications.rule=Host(`oscar-notifications.tellezlabs.com`)"
+      - "traefik.http.routers.oscar-notifications.entrypoints=web"
+      - "traefik.http.services.oscar-notifications.loadbalancer.server.port=8000"
+    networks:
+      - internal
+      - web
+
+volumes:
+  postgres_data:
+  localstack_data:
+
+networks:
+  internal:
+  web:
+    external: true
